@@ -14,6 +14,8 @@ servicios importantes como el Serial, SSH, telegram.
 Programado un servicio telegram-bot  para que mantenga la aplicaion telegram_bot.py ejecutándose continuamente.
 
 
+---
+
 Que hice con la RaspberryPi:
 Crear un servicio para que se ejecute siempre llamado telegram-bot 
 El servicio ejecuta un script de Python llamado telegram_bot.py este scrip toma de la API de telegram cada último mensaje que llegan, los procesa para extraer los comandos y ejecuta las acciones definidas en los comandos.
