@@ -1,5 +1,5 @@
 # Auotomatizacion con RaspberryPi
-telegram_bot.py :  Interroga el bot de Telegram BGRpi para esperar comandos enviados
+telegram_bot.py :  Interroga el bot de Telegram BGRpi para esperar comandos enviados  
  /start    : envia todos los coamndos
  /email  : envia email a Bruno.m8bak@gmail.com
  /mess  : escribe por SPI en un TFT de 1,8pulgadas
