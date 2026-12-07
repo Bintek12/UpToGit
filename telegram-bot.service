@@ -1,0 +1,25 @@
+[Unit]
+Description=Telegram Bot BGRpi para Raspberry Pi de Bruno
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=brunopi
+Group=brunopi
+WorkingDirectory=/home/brunopi/python-proyects/brunopi
+
+# Python del venv  → esto ES "activar el venv" en systemd
+ExecStart=/home/brunopi/python-proyects/brunopi/venv/bin/python /home/brunopi/python-proyects/brunopi/telegram_bot.py
+
+# Variables de entorno: solo si realmente tienes este archivo
+# EnvironmentFile=-/home/brunopi/python-proyects/brunopi/.env
+
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
