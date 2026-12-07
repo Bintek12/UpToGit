@@ -13,9 +13,16 @@ Resumen de las tareas
 8.	Realizar las pruebas de funcionamiento  
 
 QUEMAR EL SISTEMA OPERATIVO
+
+
 HBILITAR SSH Y USUARIO
+
+
 CREAR SERVICIO
+
 SCRIPT DE TELEGRAM
+
+
 El script de Python llamado telegram_bot.py  toma de la API de telegram cada último mensaje que llegan, los procesa para extraer los comandos con el formato
  /comando  < parámetro> 
 De esta forma se ejecuta las acciones definidas en los comandos con los parámetros de decisión o sin ellos en algunos casos.
