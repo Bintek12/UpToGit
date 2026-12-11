@@ -36,12 +36,12 @@ pwm = GPIO.PWM(TFT_BL, PWM_FREQ_HZ)
 pwm.start(BRILLO_INICIAL)
 
 # --- Sensor ultrasónico HC-SR04 ---
-TRIG, ECHO = 4, 5       # ECHO con divisor 5V→3.3V (1kΩ + 2kΩ)
+TRIG, ECHO = 13, 21       # ECHO con divisor 5V→3.3V (1kΩ + 2kΩ)
 GPIO.setup(TRIG, GPIO.OUT)
 GPIO.setup(ECHO, GPIO.IN)
 
 # --- Motor paso a paso (eje PAN) ---
-IN1, IN2, IN3, IN4 = 19, 20, 21, 22
+IN1, IN2, IN3, IN4 = 16, 19, 20, 26
 for p in (IN1, IN2, IN3, IN4):
     GPIO.setup(p, GPIO.OUT)
 
