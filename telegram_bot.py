@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+import re
+from pathlib import Path
+
 import os
 import sys
 import asyncio
@@ -77,6 +80,26 @@ MODBUS_EXCEPTION_CODES = {
     0x0B: "Dispositivo Destino del Gateway No Responde (0B): El destino no respondió.",
 }
 
+# ============================================================
+#  CONFIGURACIÓN DE RUTAS (ajusta si es necesario)
+# para que se ejecute en oro env el detector de rostros
+# ============================================================
+# --- Rutas del proyecto zeniapi (contador de rostros) ---
+ZENIAPI_DIR = Path("/home/brunopi/python-proyects/zeniapi")
+VENV_PYTHON = ZENIAPI_DIR / ".venv" / "bin" / "python"
+SCRIPT      = ZENIAPI_DIR / "contar_rostros.py"
+IMAGE_PATH  = ZENIAPI_DIR / "nume_face.jpg"   # nombre fijo, siempre sobrescrito
+
+# Patrón para extraer el número de rostros de la salida del script
+FACE_REGEX = re.compile(r"detectó\s+(\d+)\s+rostro")
+
+# Timeout de seguridad para el script (segundos)
+SCRIPT_TIMEOUT = 60
+
+# ============================================================
+#   Fin de configuracion de variables  
+# ============================================================
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -133,7 +156,7 @@ def setup_pines_desde_archivo():
 
     for pin in PINES_ESTADO:
         GPIO.setup(pin, GPIO.IN, pull_up_down=GPIO.PUD_DOWN)
-    log.info(f"Pines declarador como entradas: {PINES_ESTADO}")    
+    log.info(f"Pines declarados como entradas: {PINES_ESTADO}")    
 
 # ---------- Envío de correo ----------
 async def enviar_email(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -597,14 +620,15 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/mess texto     → muestra texto en TFT\n"
         "/clear          → limpia la pantalla\n"
         "/brillo 0-100   → ajusta brillo de la TFT\n"
-        "/estado         → estado de GPIO19–GPIO24\n"
+        "/foto           → envía última imagen\n"
         "/pines          → muestra todos los pines\n"
-        "/modbus ID,DIR  → prueba Modbus RTU\n"
+        "/estado         → estado de GPIO19–GPIO24\n"
         "/leer           → muestra estado de 1 pin\n"
         "/set            → activ nivel Hi/Low\n"
-        "/foto           → envía última imagen\n"
+        "/toggle pin     → invierte estado del pin\n" 
+        "/modbus         → prueba Modbus RTU\n"
+        "/modbusRTU      → prueba Modbus RTU\n"
         "/email          → estado vía gmail.com\n"
-        "/ping           → comprueba que estoy vivo\n\n"
         "📸 También puedes enviar una foto y se mostrará en la TFT."
     )
 
@@ -791,9 +815,6 @@ async def listar_pines(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---------- NUEVO: Handler /modbus ----------
 
-async def ping(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🏓 pong")
-
 async def enviar_foto(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ruta_foto = "/home/brunopi/python-proyects/brunopi/imagen1.jpg"
     try:
@@ -822,6 +843,83 @@ async def mostrar_foto_tft(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.exception("Error procesando la foto de Telegram")
         await update.message.reply_text(f"❌ No se pudo mostrar la foto: {e}")
 
+
+
+# ============================================================
+#  HANDLER PRINCIPAL DE FOTOS
+# ============================================================
+async def handle_photo(update, context):
+    # 1) Obtener la versión de mayor resolución de la foto enviada
+    photo = update.message.photo[-1]
+    tg_file = await context.bot.get_file(photo.file_id)
+
+    # 2) Descargar a la SD, sobrescribiendo siempre nume_face.jpg
+    try:
+        await tg_file.download_to_drive(custom_path=str(IMAGE_PATH))
+    except Exception as e:
+        await update.message.reply_text(f"❌ No pude guardar la imagen: {e}")
+        return
+
+    # 3) Mostrar en la TFT (tu función existente)
+    try:
+        mostrar_en_tft(str(IMAGE_PATH))          # ← tu función actual
+    except Exception as e:
+        print(f"⚠️ Error al mostrar en TFT: {e}")  # no abortamos por esto
+
+    # 4) Ejecutar el script de conteo en su propio venv
+    count = await _contar_rostros_async(str(IMAGE_PATH))
+
+    # 5) Responder al usuario
+    if count is None:
+        await update.message.reply_text(
+            "⚠️ No se pudo analizar la imagen. Revisa los logs del servicio."
+        )
+    else:
+        await update.message.reply_text(f"👤 Rostros detectados: {count}")
+
+
+# ============================================================
+#  EJECUCIÓN DEL SCRIPT EN SU VENV (sin bloquear el bot)
+# ============================================================
+async def _contar_rostros_async(image_path: str) -> int | None:
+    """
+    Ejecuta contar_rostros.py usando el intérprete de su propio venv
+    y devuelve el número de rostros detectados (o None si falla).
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            str(VENV_PYTHON), str(SCRIPT), image_path,
+            cwd=str(ZENIAPI_DIR),                    # para que encuentre el .onnx
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError as e:
+        print(f"❌ No se encontró el intérprete o el script: {e}")
+        return None
+
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(
+            proc.communicate(), timeout=SCRIPT_TIMEOUT
+        )
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        print(f"⏱️ El script superó {SCRIPT_TIMEOUT}s y fue terminado.")
+        return None
+
+    if proc.returncode != 0:
+        print(f"❌ El script falló (rc={proc.returncode}).")
+        print(f"   stderr: {stderr_b.decode(errors='replace')}")
+        return None
+
+    output = stdout_b.decode(errors="replace")
+    match = FACE_REGEX.search(output)
+    if not match:
+        print(f"❌ Salida inesperada del script:\n{output}")
+        return None
+
+    return int(match.group(1))
+
 # ---------- Main ----------
 def main():
     GPIO.setmode(GPIO.BCM)
@@ -838,19 +936,19 @@ def main():
     app.add_handler(CommandHandler("mess", mess))
     app.add_handler(CommandHandler("clear", clear))
     app.add_handler(CommandHandler("brillo", brillo))
+    app.add_handler(CommandHandler("foto", enviar_foto))
+    app.add_handler(CommandHandler("pines", listar_pines))
     app.add_handler(CommandHandler("estado", estado))
+    app.add_handler(CommandHandler("leer", leer_pin))
     app.add_handler(CommandHandler("set", set_pin))
     app.add_handler(CommandHandler("toggle", toggle_pin))
-    app.add_handler(CommandHandler("pines", listar_pines))
     app.add_handler(CommandHandler("modbus", modbus_handler))
     app.add_handler(CommandHandler("modbustcp", modbus_tcp_handler))
-    app.add_handler(CommandHandler("leer", leer_pin))
-    app.add_handler(CommandHandler("ping", ping))
     app.add_handler(CommandHandler("email", enviar_email))
-    app.add_handler(CommandHandler("foto", enviar_foto))
+    
 
     # Handler para fotos sin comando
-    app.add_handler(MessageHandler(filters.PHOTO, mostrar_foto_tft))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
 
     app.add_error_handler(error_handler)
 
