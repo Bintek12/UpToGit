@@ -1,0 +1,16 @@
+# Entornos virtuales (por si acaso)
+venv/
+.venv/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Sistema
+.DS_Store
+Thumbs.db
+
+# Archivos de datos / generados
+*.log
+radar_trajectory.csv
+nume_face.jpg
