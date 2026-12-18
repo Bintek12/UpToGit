@@ -1,16 +1,47 @@
-# Entornos virtuales (por si acaso)
+# --- Entorno virtual ---
 venv/
 .venv/
+env/
+ENV/
 
-# Python
+# --- Secretos ---
+.env
+*.env
+!.env.example
+
+# --- Python ---
 __pycache__/
 *.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
 
-# Sistema
+# --- Logs ---
+*.log
+logs/
+
+# --- Datos de la SD / imágenes (si están en el repo local) ---
+*.JPG
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.TXT
+*.txt
+!requirements.txt
+!README.txt
+
+# --- Basura del sistema ---
 .DS_Store
 Thumbs.db
+*.swp
+*~
 
-# Archivos de datos / generados
-*.log
-radar_trajectory.csv
-nume_face.jpg
+# --- Configuración local ---
+config_local.py
+*.local

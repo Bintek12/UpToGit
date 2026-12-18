@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-import re
-from pathlib import Path
-
 import os
 import sys
 import asyncio
@@ -22,6 +19,11 @@ from PIL import Image, ImageDraw, ImageFont
 from enviar_correo_dinamico import enviar_reporte_email
 import st7735
 import json, os
+#sys.path.insert(0, "/home/pi/proyecto")
+from sd_card_class import SDCardSPI, FatReader
+from imagen_tft_class import PantallaSD
+import subprocess
+import re
 
 # --- Modbus RTU---
 from pymodbus.client import ModbusSerialClient
@@ -30,12 +32,18 @@ from pymodbus.exceptions import ModbusIOException, ConnectionException
 from pymodbus.client import ModbusSerialClient, ModbusTcpClient
 from pymodbus.exceptions import ModbusIOException, ConnectionException
 
+import threading
+import time
+
 # ---------- Configuración ----------
 load_dotenv()
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(PROJECT_DIR)
+
+# ---------- Inicializar la tarjeta SD ----------
+#sd.init()  
 
 # --- Pines de la TFT (ST7735) ---
 TFT_DC  = 25
@@ -80,26 +88,6 @@ MODBUS_EXCEPTION_CODES = {
     0x0B: "Dispositivo Destino del Gateway No Responde (0B): El destino no respondió.",
 }
 
-# ============================================================
-#  CONFIGURACIÓN DE RUTAS (ajusta si es necesario)
-# para que se ejecute en oro env el detector de rostros
-# ============================================================
-PROJECT_DIR = Path("/home/brunopi/python-proyects/zeniapi")
-VENV_PYTHON = PROJECT_DIR / ".venv" / "bin" / "python"
-# VENV_PYTHON = Path("/home/brunopi/python-proyects/zeniapi/.env/bin/python")
-SCRIPT      = PROJECT_DIR / "contar_rostros.py"
-IMAGE_PATH  = PROJECT_DIR / "nume_face.jpg"   # nombre fijo, siempre sobrescrito
-
-# Patrón para extraer el número de rostros de la salida del script
-FACE_REGEX = re.compile(r"detectó\s+(\d+)\s+rostro")
-
-# Timeout de seguridad para el script (segundos)
-SCRIPT_TIMEOUT = 60
-
-# ============================================================
-#   Fin de configuracion de variables  
-# ============================================================
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -143,6 +131,7 @@ def guardar_estado(pines):
         json.dump(estado, f)
 
 def setup_pines_desde_archivo():
+    GPIO.setmode(GPIO.BCM)
     estado_previo = {}
     if os.path.exists(ESTADO_FILE):
         with open(ESTADO_FILE, "r") as f:
@@ -156,7 +145,7 @@ def setup_pines_desde_archivo():
 
     for pin in PINES_ESTADO:
         GPIO.setup(pin, GPIO.IN, pull_up_down=GPIO.PUD_DOWN)
-    log.info(f"Pines declarados como entradas: {PINES_ESTADO}")    
+    log.info(f"Pines declarador como entradas: {PINES_ESTADO}")    
 
 # ---------- Envío de correo ----------
 async def enviar_email(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -215,7 +204,7 @@ def mostrar_en_tft(texto: str, titulo: str = "Telegram"):
 
     disp.display(image)
 
-# ---------- NUEVO: Lógica Modbus profesional ----------
+# ---------- Lógica Modbus profesional ----------
 def _ejecutar_operacion_modbus(
     slave_id: int,
     tipo: str,
@@ -344,19 +333,47 @@ def _parse_host_port(host_str: str) -> tuple[str, int]:
         return host, int(port_str)
     return host_str, MODBUS_TCP_DEFAULT_PORT
 
+# ---------- Capa de bajo nivel: lanza excepción, devuelve valor crudo ----------
+def leer_modbus_tcp_crudo(
+    host: str, port: int, unit_id: int,
+    tipo: str, direccion: int,
+) -> int | bool:
+    """
+    Lee un único registro/coil vía Modbus TCP.
+    Lanza excepción si hay error de red, timeout o excepción Modbus.
+    Devuelve int (HR/IR) o bool (C/DI).
+    """
+    tipo = tipo.upper().strip()
+    if tipo not in ("HR", "IR", "C", "DI"):
+        raise ValueError(f"Tipo Modbus inválido: {tipo}")
 
-def _ejecutar_operacion_modbus_tcp(
-    host: str,
-    port: int,
-    unit_id: int,
-    tipo: str,
-    direccion: int,
-    valor: int | None = None,
-) -> str:
-    """
-    Ejecuta una operación Modbus TCP (lectura o escritura).
-    Devuelve siempre un string descriptivo. Nunca lanza excepción al exterior.
-    """
+    client = ModbusTcpClient(host=host, port=port, timeout=MODBUS_TCP_TIMEOUT)
+    if not client.connect():
+        raise ConnectionError(f"No se pudo conectar a {host}:{port}")
+
+    try:
+        if tipo == "HR":
+            rr = client.read_holding_registers(address=direccion, count=1, device_id=unit_id)
+        elif tipo == "IR":
+            rr = client.read_input_registers(address=direccion, count=1, device_id=unit_id)
+        elif tipo == "C":
+            rr = client.read_coils(address=direccion, count=1, device_id=unit_id)
+        else:  # DI
+            rr = client.read_discrete_inputs(address=direccion, count=1, device_id=unit_id)
+
+        if rr.isError():
+            codigo = getattr(rr, "exception_code", None)
+            msg = MODBUS_EXCEPTION_CODES.get(codigo, f"Excepción desconocida: {codigo}")
+            raise RuntimeError(f"Error Modbus lectura {tipo}[{direccion}]: {msg}")
+
+        if tipo in ("HR", "IR"):
+            return rr.registers[0]
+        return bool(rr.bits[0])
+
+    finally:
+        client.close()
+
+def _ejecutar_operacion_modbus_tcp(host, port, unit_id, tipo, direccion, valor=None) -> str:
     tipo = tipo.upper().strip()
     if tipo not in ("HR", "IR", "C", "DI"):
         return f"? Tipo '{tipo}' no válido. Usa: HR, IR, C o DI."
@@ -365,63 +382,14 @@ def _ejecutar_operacion_modbus_tcp(
     if es_escritura and tipo in ("IR", "DI"):
         return f"? El tipo '{tipo}' es de solo lectura. No se puede escribir."
 
-    client = ModbusTcpClient(host=host, port=port, timeout=MODBUS_TCP_TIMEOUT)
-
-    if not client.connect():
-        return f"? No se pudo conectar a {host}:{port}. Verifica red, firewall y que el esclavo esté escuchando."
-
-    resultado = []
-    try:
-        # ---------- LECTURA ----------
-        if not es_escritura:
-            try:
-                if tipo == "HR":
-                    rr = client.read_holding_registers(
-                        address=direccion, count=1, device_id=unit_id
-                    )
-                    etiqueta = f"HR[{direccion}]"
-                elif tipo == "IR":
-                    rr = client.read_input_registers(
-                        address=direccion, count=1, device_id=unit_id
-                    )
-                    etiqueta = f"IR[{direccion}]"
-                elif tipo == "C":
-                    rr = client.read_coils(
-                        address=direccion, count=1, device_id=unit_id
-                    )
-                    etiqueta = f"Coil[{direccion}]"
-                else:  # DI
-                    rr = client.read_discrete_inputs(
-                        address=direccion, count=1, device_id=unit_id
-                    )
-                    etiqueta = f"DI[{direccion}]"
-
-                if rr.isError():
-                    codigo = getattr(rr, "exception_code", None)
-                    msg = MODBUS_EXCEPTION_CODES.get(
-                        codigo, f"Código de excepción desconocido: {codigo}"
-                    )
-                    resultado.append(
-                        f"? Error Modbus en lectura de {etiqueta}: {msg}"
-                    )
-                else:
-                    if tipo in ("HR", "IR"):
-                        val = rr.registers[0]
-                    else:
-                        val = rr.bits[0]
-                    resultado.append(
-                        f"📡 TCP {host}:{port} → {etiqueta} = {val}"
-                    )
-
-            except ModbusIOException as e:
-                resultado.append(f"? Timeout o error de trama en lectura TCP: {e}")
-            except ConnectionException as e:
-                resultado.append(f"? Error de conexión TCP durante lectura: {e}")
-            except Exception as e:
-                resultado.append(
-                    f"? Error inesperado en lectura TCP: {type(e).__name__}: {e}"
-                )
-
+    # ---- LECTURA ----
+    if not es_escritura:
+        try:
+            v = leer_modbus_tcp_crudo(host, port, unit_id, tipo, direccion)
+            etiqueta = {"HR": "HR", "IR": "IR", "C": "Coil", "DI": "DI"}[tipo]
+            return f"📡 TCP {host}:{port} → {etiqueta}[{direccion}] = {v}"
+        except Exception as e:
+            return f"? {e}"
         # ---------- ESCRITURA ----------
         else:
             try:
@@ -464,9 +432,8 @@ def _ejecutar_operacion_modbus_tcp(
                     f"? Error inesperado en escritura TCP: {type(e).__name__}: {e}"
                 )
 
-    finally:
-        client.close()
-
+        finally:
+            client.close()
     return "\n".join(resultado) if resultado else "?? No se obtuvo ningún resultado."
 
 # ---------- NUEVO: Handler /modbus profesional ----------
@@ -620,15 +587,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/mess texto     → muestra texto en TFT\n"
         "/clear          → limpia la pantalla\n"
         "/brillo 0-100   → ajusta brillo de la TFT\n"
-        "/foto           → envía última imagen\n"
-        "/pines          → muestra todos los pines\n"
         "/estado         → estado de GPIO19–GPIO24\n"
+        "/pines          → muestra todos los pines\n"
+        "/modbus ID,DIR  → prueba Modbus RTU\n"
         "/leer           → muestra estado de 1 pin\n"
         "/set            → activ nivel Hi/Low\n"
-        "/toggle pin     → invierte estado del pin\n" 
-        "/modbus         → prueba Modbus RTU\n"
-        "/modbusRTU      → prueba Modbus RTU\n"
+        "/foto           → envía última imagen\n"
         "/email          → estado vía gmail.com\n"
+        "/ping           → comprueba que estoy vivo\n\n"
         "📸 También puedes enviar una foto y se mostrará en la TFT."
     )
 
@@ -813,7 +779,8 @@ async def listar_pines(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.exception("Error listando pines")
         await update.message.reply_text(f"❌ Error al listar pines: {e}")
 
-# ---------- NUEVO: Handler /modbus ----------
+async def ping(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("🏓 pong")
 
 async def enviar_foto(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ruta_foto = "/home/brunopi/python-proyects/brunopi/imagen1.jpg"
@@ -844,86 +811,93 @@ async def mostrar_foto_tft(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"❌ No se pudo mostrar la foto: {e}")
 
 
+def Init_TFT_SD():
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setup(TFT_BL, GPIO.OUT, initial=GPIO.HIGH)
+    
+    # 1) SD
+    log.info("Inicializando tarjeta SD por SPI...")
+    sd = SDCardSPI(bus=0, device=1)
+    log.info(f"SD detectada: {sd.sectors} sectores ({sd.sectors * 512 / 1024 / 1024:.1f} MB)")
 
-# ============================================================
-#  HANDLER PRINCIPAL DE FOTOS
-# ============================================================
-async def handle_photo(update, context):
-    # 1) Obtener la versión de mayor resolución de la foto enviada
-    photo = update.message.photo[-1]
-    tg_file = await context.bot.get_file(photo.file_id)
+    # 2) FAT
+    fat = FatReader(sd)
+    log.info(f"Sistema de archivos: FAT{fat.fat_type}")
+    archivos = fat.list_files()
+    log.info(f"Archivos en la SD: {archivos}")
 
-    # 2) Descargar a la SD, sobrescribiendo siempre nume_face.jpg
+def obtener_temperatura_cpu():
+    """Devuelve la temperatura de la CPU en °C o None."""
     try:
-        await tg_file.download_to_drive(custom_path=str(IMAGE_PATH))
-    except Exception as e:
-        await update.message.reply_text(f"❌ No pude guardar la imagen: {e}")
-        return
+        salida = subprocess.check_output(['vcgencmd', 'measure_temp'], text=True)
+        return float(re.search(r'\d+\.\d+', salida).group())
+    except (subprocess.CalledProcessError, AttributeError, FileNotFoundError):
+        return None
 
-    # 3) Mostrar en la TFT (tu función existente)
-    try:
-        mostrar_en_tft(str(IMAGE_PATH))          # ← tu función actual
-    except Exception as e:
-        print(f"⚠️ Error al mostrar en TFT: {e}")  # no abortamos por esto
-
-    # 4) Ejecutar el script de conteo en su propio venv
-    count = await _contar_rostros_async(str(IMAGE_PATH))
-
-    # 5) Responder al usuario
-    if count is None:
-        await update.message.reply_text(
-            "⚠️ No se pudo analizar la imagen. Revisa los logs del servicio."
-        )
-    else:
-        await update.message.reply_text(f"👤 Rostros detectados: {count}")
-
-
-# ============================================================
-#  EJECUCIÓN DEL SCRIPT EN SU VENV (sin bloquear el bot)
-# ============================================================
-async def _contar_rostros_async(image_path: str) -> int | None:
+        
+#--------------------------------------------------------
+# ---------- Bucle de control (hilo principal) ----------
+#--------------------------------------------------------
+def bucle_control(pantalla, intervalo_modbus=1.0, intervalo_tft=2.0):
     """
-    Ejecuta contar_rostros.py usando el intérprete de su propio venv
-    y devuelve el número de rostros detectados (o None si falla).
+    Bucle principal de control:
+      - Lee MODBUS periódicamente
+      - Atiende botones GPIO
+      - Refresca la TFT (temperatura + estado)
+    Se detiene con Ctrl+C (KeyboardInterrupt).
     """
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            str(VENV_PYTHON), str(SCRIPT), image_path,
-            cwd=str(PROJECT_DIR),                    # para que encuentre el .onnx
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except FileNotFoundError as e:
-        print(f"❌ No se encontró el intérprete o el script: {e}")
-        return None
+    ultimo_modbus = 0.0
+    ultimo_tft    = 0.0
+    estado_modbus = "OK"
+    datos_modbus  = None
 
-    try:
-        stdout_b, stderr_b = await asyncio.wait_for(
-            proc.communicate(), timeout=SCRIPT_TIMEOUT
-        )
-    except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
-        print(f"⏱️ El script superó {SCRIPT_TIMEOUT}s y fue terminado.")
-        return None
+    while True:
+        ahora = time.time()
 
-    if proc.returncode != 0:
-        print(f"❌ El script falló (rc={proc.returncode}).")
-        print(f"   stderr: {stderr_b.decode(errors='replace')}")
-        return None
+        # --- 1) MODBUS ---
+        if ahora - ultimo_modbus >= intervalo_modbus:
+            try:
+                datos_modbus = _ejecutar_operacion_modbus_tcp(MODBUS_TCP_HOST,MODBUS_TCP_PORT,MODBUS_TCP_UNIT_ID,"HR",1)
+                estado_modbus = "OK"
+            except Exception as e:
+                log.exception("Error MODBUS")
+                estado_modbus = "ERR"
+            ultimo_modbus = ahora
 
-    output = stdout_b.decode(errors="replace")
-    match = FACE_REGEX.search(output)
-    if not match:
-        print(f"❌ Salida inesperada del script:\n{output}")
-        return None
+        # --- 2) Botones GPIO ---
+        try:
+            atender_botones_gpio()                    # <-- tu función
+        except Exception:
+            log.exception("Error botones GPIO")
 
-    return int(match.group(1))
+        # --- 3) Refresco TFT (temperatura + estado) ---
+        if ahora - ultimo_tft >= intervalo_tft:
+            try:
+                temp = obtener_temperatura_cpu()
+                texto_temp = f"{temp:.1f}"
+            except Exception:
+                texto_temp = "N/A"
+
+            pantalla.render([
+                {"texto": texto_temp, "pos": (50, 70), "tamano": 12,
+                 "color": (255, 255, 0), "fondo": (0, 0, 0)},
+                {"texto": f"SD: OK", "pos": (25, 40), "tamano": 12,
+                 "color": (0, 255, 0), "fondo": (0, 0, 0)},
+                {"texto": f"MB: {estado_modbus}", "pos": (25, 100), "tamano": 10,
+                 "color": (0, 200, 255), "fondo": (0, 0, 0)},
+            ])
+            ultimo_tft = ahora
+
+        time.sleep(0.05)   # evita CPU al 100%
 
 # ---------- Main ----------
 def main():
-    GPIO.setmode(GPIO.BCM)
+    Init_TFT_SD()
+    sd = SDCardSPI(bus=0, device=1)
+    fat = FatReader(sd)
     setup_pines_desde_archivo()
+
+    pantalla = PantallaSD(disp, fat, "RELOJ1.JPG", ancho=128, alto=120)
 
     if not BOT_TOKEN:
         log.error("Falta TELEGRAM_BOT_TOKEN en .env")
@@ -931,36 +905,42 @@ def main():
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
-    # Handlers de comandos
+    # Handlers
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("mess", mess))
     app.add_handler(CommandHandler("clear", clear))
     app.add_handler(CommandHandler("brillo", brillo))
-    app.add_handler(CommandHandler("foto", enviar_foto))
-    app.add_handler(CommandHandler("pines", listar_pines))
     app.add_handler(CommandHandler("estado", estado))
-    app.add_handler(CommandHandler("leer", leer_pin))
     app.add_handler(CommandHandler("set", set_pin))
     app.add_handler(CommandHandler("toggle", toggle_pin))
+    app.add_handler(CommandHandler("pines", listar_pines))
     app.add_handler(CommandHandler("modbus", modbus_handler))
     app.add_handler(CommandHandler("modbustcp", modbus_tcp_handler))
+    app.add_handler(CommandHandler("leer", leer_pin))
+    app.add_handler(CommandHandler("ping", ping))
     app.add_handler(CommandHandler("email", enviar_email))
-    
-
-    # Handler para fotos sin comando
+    app.add_handler(CommandHandler("foto", enviar_foto))
     app.add_handler(MessageHandler(filters.PHOTO, mostrar_foto_tft))
-
     app.add_error_handler(error_handler)
 
-    log.info("Bot iniciado, esperando mensajes de Telegram...")
+    # --- Arrancar Telegram en un hilo aparte ---
+    def _run_telegram():
+        # run_polling() crea su propio event loop; hay que inicializar la app
+        app.run_polling(close_loop=False)
+
+    hilo_tg = threading.Thread(target=_run_telegram, daemon=True, name="telegram")
+    hilo_tg.start()
+    log.info("Telegram iniciado en hilo secundario.")
+
+    # --- El hilo principal se queda en el bucle de control ---
     try:
-        app.run_polling()
+        bucle_control(pantalla)
     except KeyboardInterrupt:
         log.info("Detenido por el usuario")
     finally:
         try:
             pwm.stop()
-            #GPIO.cleanup()
+            GPIO.cleanup()
             log.info("PWM liberados correctamente")
         except Exception:
             log.exception("Error cerrando PWM/GPIO")
