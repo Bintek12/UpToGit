@@ -25,10 +25,7 @@ from imagen_tft_class import PantallaSD
 import subprocess
 import re
 
-# --- Modbus RTU---
-from pymodbus.client import ModbusSerialClient
-from pymodbus.exceptions import ModbusIOException, ConnectionException
-# --- Modbus TCP---
+# --- Modbus RTU------ Modbus TCP---
 from pymodbus.client import ModbusSerialClient, ModbusTcpClient
 from pymodbus.exceptions import ModbusIOException, ConnectionException
 
@@ -164,6 +161,21 @@ async def enviar_email(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("⏳ Enviando reporte por correo...")
     ok, mensaje = await asyncio.to_thread(enviar_reporte_email)
     await update.message.reply_text(mensaje)
+
+async def captura_tft(update, context):
+    try:
+        if pantalla is None:
+            await update.message.reply_text("TFT aún no inicializada.")
+            return
+        ruta = pantalla.guardar_captura()
+        with open(ruta, "rb") as f:
+            await update.message.reply_photo(
+                photo=f,
+                caption=f"Captura TFT: {os.path.basename(ruta)}",
+            )
+    except Exception as e:
+        log.exception("Error capturando TFT")
+        await update.message.reply_text(f"Error capturando TFT: {e}")
 
 # ---------- Error handler ----------
 async def error_handler(update, context):
@@ -384,8 +396,18 @@ def leer_modbus_tcp_crudo(
 
     finally:
         client.close()
-
-def _ejecutar_operacion_modbus_tcp(host, port, unit_id, tipo, direccion, valor=None) -> str:
+def _ejecutar_operacion_modbus_tcp(
+    host: str,
+    port: int,
+    unit_id: int,
+    tipo: str,
+    direccion: int,
+    valor: int | None = None,
+) -> str:
+    """
+    Ejecuta una operación Modbus TCP (lectura o escritura).
+    Devuelve siempre un string descriptivo. Nunca lanza excepción al exterior.
+    """
     tipo = tipo.upper().strip()
     if tipo not in ("HR", "IR", "C", "DI"):
         return f"? Tipo '{tipo}' no válido. Usa: HR, IR, C o DI."
@@ -394,7 +416,7 @@ def _ejecutar_operacion_modbus_tcp(host, port, unit_id, tipo, direccion, valor=N
     if es_escritura and tipo in ("IR", "DI"):
         return f"? El tipo '{tipo}' es de solo lectura. No se puede escribir."
 
-    # ---- LECTURA ----
+    # ---- LECTURA: reutiliza la capa cruda (NO crea client aquí) ----
     if not es_escritura:
         try:
             v = leer_modbus_tcp_crudo(host, port, unit_id, tipo, direccion)
@@ -402,52 +424,58 @@ def _ejecutar_operacion_modbus_tcp(host, port, unit_id, tipo, direccion, valor=N
             return f"📡 TCP {host}:{port} → {etiqueta}[{direccion}] = {v}"
         except Exception as e:
             return f"? {e}"
-        # ---------- ESCRITURA ----------
-        else:
-            try:
-                if tipo == "HR":
-                    rr = client.write_register(
-                        address=direccion, value=valor, device_id=unit_id
-                    )
-                    etiqueta = f"HR[{direccion}]"
-                else:  # C
-                    bool_val = bool(valor) if valor in (0, 1) else None
-                    if bool_val is None:
-                        resultado.append(
-                            "? Para Coil, el valor debe ser 0 (False) o 1 (True)."
-                        )
-                        return "\n".join(resultado)
-                    rr = client.write_coil(
-                        address=direccion, value=bool_val, device_id=unit_id
-                    )
-                    etiqueta = f"Coil[{direccion}]"
 
-                if rr.isError():
-                    codigo = getattr(rr, "exception_code", None)
-                    msg = MODBUS_EXCEPTION_CODES.get(
-                        codigo, f"Código de excepción desconocido: {codigo}"
-                    )
-                    resultado.append(
-                        f"? Error Modbus en escritura de {etiqueta}: {msg}"
-                    )
-                else:
-                    resultado.append(
-                        f"✅ TCP {host}:{port} → {etiqueta} escrito con valor {valor}"
-                    )
+    # ---- ESCRITURA: aquí SÍ se crea client, y el finally lo cierra ----
+    client = ModbusTcpClient(host=host, port=port, timeout=MODBUS_TCP_TIMEOUT)
+    if not client.connect():
+        client.close()                       # <-- cerrar también si no conecta
+        return f"? No se pudo conectar a {host}:{port}. Verifica red, firewall y que el esclavo esté escuchando."
 
-            except ModbusIOException as e:
-                resultado.append(f"? Timeout o error de trama en escritura TCP: {e}")
-            except ConnectionException as e:
-                resultado.append(f"? Error de conexión TCP durante escritura: {e}")
-            except Exception as e:
+    resultado = []
+    try:
+        try:
+            if tipo == "HR":
+                rr = client.write_register(
+                    address=direccion, value=valor, device_id=unit_id
+                )
+                etiqueta = f"HR[{direccion}]"
+            else:  # C
+                bool_val = bool(valor) if valor in (0, 1) else None
+                if bool_val is None:
+                    resultado.append(
+                        "? Para Coil, el valor debe ser 0 (False) o 1 (True)."
+                    )
+                    return "\n".join(resultado)
+                rr = client.write_coil(
+                    address=direccion, value=bool_val, device_id=unit_id
+                )
+                etiqueta = f"Coil[{direccion}]"
+
+            if rr.isError():
+                codigo = getattr(rr, "exception_code", None)
+                msg = MODBUS_EXCEPTION_CODES.get(
+                    codigo, f"Código de excepción desconocido: {codigo}"
+                )
                 resultado.append(
-                    f"? Error inesperado en escritura TCP: {type(e).__name__}: {e}"
+                    f"? Error Modbus en escritura de {etiqueta}: {msg}"
+                )
+            else:
+                resultado.append(
+                    f"✅ TCP {host}:{port} → {etiqueta} escrito con valor {valor}"
                 )
 
-        finally:
-            client.close()
-    return "\n".join(resultado) if resultado else "?? No se obtuvo ningún resultado."
+        except ModbusIOException as e:
+            resultado.append(f"? Timeout o error de trama en escritura TCP: {e}")
+        except ConnectionException as e:
+            resultado.append(f"? Error de conexión TCP durante escritura: {e}")
+        except Exception as e:
+            resultado.append(
+                f"? Error inesperado en escritura TCP: {type(e).__name__}: {e}"
+            )
+    finally:
+        client.close()
 
+    return "\n".join(resultado) if resultado else "?? No se obtuvo ningún resultado."
 # ---------- NUEVO: Handler /modbus profesional ----------
 async def modbus_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
@@ -971,6 +999,7 @@ def bucle_control(pantalla, intervalo_modbus=1.0, intervalo_tft=2.0):
         time.sleep(0.05)
 
 _tg_loop = None   # variable global para poder pararla desde main()
+pantalla = None
 
 def _run_telegram(app):
     global _tg_loop
@@ -1009,7 +1038,9 @@ def main():
     logging.getLogger("pymodbus").setLevel(logging.CRITICAL)
 
     #----- Cargar la imagen de fondo de la pantalla TFT -----------
+    global pantalla
     pantalla = PantallaSD(disp, fat, "RELOJ1.JPG", ancho=128, alto=120)
+    
 
     if not BOT_TOKEN:
         log.error("Falta TELEGRAM_BOT_TOKEN en .env")
@@ -1033,6 +1064,7 @@ def main():
     app.add_handler(CommandHandler("email", enviar_email))
     app.add_handler(CommandHandler("foto", enviar_foto))
     app.add_handler(MessageHandler(filters.PHOTO, mostrar_foto_tft))
+    app.add_handler(CommandHandler("captura", captura_tft))
     app.add_error_handler(error_handler)
 
     # --- Arrancar Telegram en hilo secundario SIN signal handlers (punto 1) ---
